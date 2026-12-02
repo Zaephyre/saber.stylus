@@ -1,0 +1,353 @@
+diff -ruN a/lib/components/canvas/canvas_gesture_detector.dart b/lib/components/canvas/canvas_gesture_detector.dart
+--- a/lib/components/canvas/canvas_gesture_detector.dart	2026-12-02 01:21:59.515980859 +0000
++++ b/lib/components/canvas/canvas_gesture_detector.dart	2026-12-02 01:22:22.437320984 +0000
+@@ -9,6 +9,8 @@
+ import 'package:material_ui/material_ui.dart';
+ import 'package:saber/components/canvas/hud/canvas_hud.dart';
+ import 'package:saber/components/canvas/interactive_canvas.dart';
++import 'package:saber/components/canvas/palm_rejection.dart';
++import 'package:saber/components/canvas/palm_rejection_overlay.dart';
+ import 'package:saber/data/editor/page.dart';
+ import 'package:saber/data/extensions/change_notifier_extensions.dart';
+ import 'package:saber/data/extensions/matrix4_extensions.dart';
+@@ -146,6 +148,19 @@
+ class CanvasGestureDetectorState extends State<CanvasGestureDetector> {
+   late var containerBounds = const BoxConstraints();
+ 
++  /// Ignores touches that look like a resting palm.
++  /// Useful for passive (capacitive) styluses, which Android reports as touch.
++  late final palmRejection = PalmRejectionFilter(config: _palmRejectionConfig);
++
++  PalmRejectionConfig _palmRejectionConfig() => PalmRejectionConfig(
++    enabled: stows.palmRejection.value,
++    palmRadius: stows.palmRejectionPalmRadius.value,
++    stylusRadius: stows.palmRejectionStylusRadius.value,
++    edgeMargin: stows.palmRejectionEdgeMargin.value,
++    screenWidth: mounted ? MediaQuery.sizeOf(context).width : double.infinity,
++    debug: stows.palmRejectionDebugOverlay.value,
++  );
++
+   /// If zooming is locked, this is the zoom level.
+   /// Otherwise, this is null.
+   late double? zoomLockedValue = stows.lastZoomLock.value
+@@ -407,6 +422,8 @@
+   }
+ 
+   void _listenerPointerEvent(PointerEvent event) {
++    palmRejection.track(event);
++
+     final isStylus =
+         event.kind == PointerDeviceKind.stylus ||
+         event.kind == PointerDeviceKind.invertedStylus;
+@@ -465,6 +482,7 @@
+   }
+ 
+   void _listenerPointerUpEvent(PointerEvent event) {
++    palmRejection.track(event);
+     widget.updatePointerData(event.kind, null);
+     if (stylusButtonWasPressed) {
+       stylusButtonWasPressed = false;
+@@ -472,6 +490,10 @@
+     }
+   }
+ 
++  void _listenerPointerCancelEvent(PointerEvent event) {
++    palmRejection.track(event);
++  }
++
+   @override
+   Widget build(BuildContext context) {
+     final screenSize = MediaQuery.sizeOf(context);
+@@ -482,6 +504,7 @@
+           onPointerDown: _listenerPointerEvent,
+           onPointerMove: _listenerPointerEvent,
+           onPointerUp: _listenerPointerUpEvent,
++          onPointerCancel: _listenerPointerCancelEvent,
+           onPointerHover: _listenerPointerHoverEvent,
+           child: GestureDetector(
+             child: LayoutBuilder(
+@@ -505,6 +528,7 @@
+                   ),
+ 
+                   transformationController: widget._transformationController,
++                  palmRejection: palmRejection,
+ 
+                   isDrawGesture: widget.isDrawGesture,
+                   onInteractionEnd: widget.onInteractionEnd,
+@@ -549,6 +573,23 @@
+             }),
+           ),
+         ),
++        Positioned.fill(
++          child: IgnorePointer(
++            child: ValueListenableBuilder(
++              valueListenable: stows.palmRejectionDebugOverlay,
++              builder: (context, showOverlay, _) {
++                if (!showOverlay) return const SizedBox.shrink();
++                return Align(
++                  alignment: Alignment.topLeft,
++                  child: Padding(
++                    padding: const EdgeInsets.all(8),
++                    child: PalmRejectionOverlay(filter: palmRejection),
++                  ),
++                );
++              },
++            ),
++          ),
++        ),
+       ],
+     );
+   }
+@@ -562,6 +603,7 @@
+     widget._transformationController.removeListener(onTransformChanged);
+     widget._transformationController.dispose();
+     _removeKeybindings();
++    palmRejection.dispose();
+     super.dispose();
+   }
+ 
+diff -ruN a/lib/components/canvas/interactive_canvas.dart b/lib/components/canvas/interactive_canvas.dart
+--- a/lib/components/canvas/interactive_canvas.dart	2026-12-02 01:21:59.514526305 +0000
++++ b/lib/components/canvas/interactive_canvas.dart	2026-12-02 01:21:59.544850288 +0000
+@@ -17,6 +17,7 @@
+ import 'package:flutter/physics.dart';
+ import 'package:flutter/services.dart';
+ import 'package:material_ui/material_ui.dart';
++import 'package:saber/components/canvas/palm_rejection.dart';
+ import 'package:vector_math/vector_math_64.dart' show Matrix4, Quad, Vector3;
+ 
+ typedef InteractiveCanvasViewerWidgetBuilder = Widget Function(
+@@ -49,6 +50,7 @@
+     this.transformationController,
+     this.alignment,
+     this.trackpadScrollCausesScale = false,
++    this.palmRejection,
+     required Widget this.child,
+   }) : assert(minScale > 0),
+        assert(interactionEndFrictionCoefficient > 0),
+@@ -96,6 +98,7 @@
+     this.transformationController,
+     this.alignment,
+     this.trackpadScrollCausesScale = false,
++    this.palmRejection,
+     required InteractiveCanvasViewerWidgetBuilder this.builder,
+   }) : assert(minScale > 0),
+        assert(interactionEndFrictionCoefficient > 0),
+@@ -337,6 +340,10 @@
+   /// A function to distinguish a draw gesture and a pan/zoom gesture.
+   final bool Function(ScaleStartDetails scaleDetails)? isDrawGesture;
+ 
++  /// If set, touches that this filter rejects (e.g. a resting palm) are never
++  /// given to the gesture recognizer, so they can't draw, pan or zoom.
++  final PalmRejectionFilter? palmRejection;
++
+   /// Called when any gesture ends.
+   final GestureScaleEndCallback? onInteractionEnd;
+ 
+@@ -1114,13 +1121,37 @@
+     return Listener(
+       key: _parentKey,
+       onPointerSignal: _receivedPointerSignal,
+-      child: GestureDetector(
++      // Equivalent to a GestureDetector with the scale callbacks, but using
++      // a recognizer that can reject palm touches before they join the gesture.
++      child: RawGestureDetector(
+         behavior: HitTestBehavior.opaque, // Necessary when panning off screen.
+-        onScaleEnd: _onScaleEnd,
+-        onScaleStart: _onScaleStart,
+-        onScaleUpdate: _onScaleUpdate,
+-        trackpadScrollCausesScale: widget.trackpadScrollCausesScale,
+-        trackpadScrollToScaleFactor: Offset(0, -1 / widget.scaleFactor),
++        gestures: <Type, GestureRecognizerFactory>{
++          PalmRejectingScaleGestureRecognizer:
++              GestureRecognizerFactoryWithHandlers<
++                PalmRejectingScaleGestureRecognizer
++              >(
++                () => PalmRejectingScaleGestureRecognizer(
++                  debugOwner: this,
++                  palmRejection: widget.palmRejection,
++                ),
++                (PalmRejectingScaleGestureRecognizer instance) {
++                  instance
++                    ..palmRejection = widget.palmRejection
++                    ..onStart = _onScaleStart
++                    ..onUpdate = _onScaleUpdate
++                    ..onEnd = _onScaleEnd
++                    ..gestureSettings = MediaQuery.maybeGestureSettingsOf(
++                      context,
++                    )
++                    ..trackpadScrollCausesScale =
++                        widget.trackpadScrollCausesScale
++                    ..trackpadScrollToScaleFactor = Offset(
++                      0,
++                      -1 / widget.scaleFactor,
++                    );
++                },
++              ),
++        },
+         child: child,
+       ),
+     );
+diff -ruN a/lib/data/prefs.dart b/lib/data/prefs.dart
+--- a/lib/data/prefs.dart	2026-12-02 01:21:59.517245083 +0000
++++ b/lib/data/prefs.dart	2026-12-02 01:22:22.437454707 +0000
+@@ -209,6 +209,45 @@
+     volatile: !_isOnMainIsolate,
+   );
+ 
++  /// Ignores touches that look like a resting palm.
++  /// Useful for passive (capacitive) styluses, which Android reports as touch.
++  final palmRejection = PlainStow(
++    'palmRejection',
++    true,
++    volatile: !_isOnMainIsolate,
++  );
++
++  /// Touches with a contact radius (logical px) at least this large
++  /// are treated as a palm.
++  final palmRejectionPalmRadius = PlainStow<double>(
++    'palmRejectionPalmRadius',
++    40,
++    volatile: !_isOnMainIsolate,
++  );
++
++  /// Touches with a contact radius (logical px) at most this large are treated
++  /// as the stylus tip, and other touches are ignored while one is down.
++  final palmRejectionStylusRadius = PlainStow<double>(
++    'palmRejectionStylusRadius',
++    10,
++    volatile: !_isOnMainIsolate,
++  );
++
++  /// Touches this close (logical px) to the left/right screen edges are
++  /// ignored. 0 to disable.
++  final palmRejectionEdgeMargin = PlainStow<double>(
++    'palmRejectionEdgeMargin',
++    0,
++    volatile: !_isOnMainIsolate,
++  );
++
++  /// Shows the measured size of each touch in the editor, for calibration.
++  final palmRejectionDebugOverlay = PlainStow(
++    'palmRejectionDebugOverlay',
++    false,
++    volatile: !_isOnMainIsolate,
++  );
++
+   final recentColorsChronological = PlainStow(
+     'recentColorsChronological',
+     <String>[],
+diff -ruN a/lib/i18n/en.i18n.yaml b/lib/i18n/en.i18n.yaml
+--- a/lib/i18n/en.i18n.yaml	2026-12-02 01:21:59.519775124 +0000
++++ b/lib/i18n/en.i18n.yaml	2026-12-02 01:22:22.437735631 +0000
+@@ -118,6 +118,11 @@
+     disableEraserAfterUse: Auto-disable the eraser
+     hideFingerDrawingToggle: Hide the finger drawing toggle
+     autoDisableFingerDrawingWhenStylusDetected: Auto-disable finger drawing
++    palmRejection: Palm rejection
++    palmRejectionPalmSize: Palm size
++    palmRejectionStylusSize: Stylus tip size
++    palmRejectionEdgeMargin: Ignore screen edges
++    palmRejectionDebugOverlay: Show touch sizes
+     editorPromptRename: Prompt you to rename new notes
+     recentColorsDontSavePresets: Don't save preset colors in recent colors
+     recentColorsLength: How many recent colors to store
+@@ -139,6 +144,11 @@
+       fixedOn: Finger drawing is fixed as enabled
+       fixedOff: Finger drawing is fixed as disabled
+     autoDisableFingerDrawingWhenStylusDetected: Turn off finger drawing when a stylus is detected
++    palmRejection: Ignores your palm while you write, including with styluses that Android treats as a finger
++    palmRejectionPalmSize: Touches at least this large are ignored
++    palmRejectionStylusSize: While a touch this small is down, all other touches are ignored
++    palmRejectionEdgeMargin: Ignores touches this close to the left and right edges
++    palmRejectionDebugOverlay: Shows the measured size of each touch, to help choose the values above
+     editorPromptRename: You can always rename notes later
+     printPageIndicators: Show page indicators in exports
+     autosave: Auto-save after a short delay, or never
+@@ -179,6 +189,7 @@
+     unsupported: This feature is currently only for developers. Using it will likely result in data loss.
+   autosaveDisabled: Never
+   shapeRecognitionDisabled: Never
++  palmRejectionEdgeOff: Off
+ logs:
+   logs: Logs
+   viewLogs: View logs
+diff -ruN a/lib/pages/home/settings.dart b/lib/pages/home/settings.dart
+--- a/lib/pages/home/settings.dart	2026-12-02 01:21:59.518541791 +0000
++++ b/lib/pages/home/settings.dart	2026-12-02 01:22:22.437597165 +0000
+@@ -419,6 +419,75 @@
+                   },
+                 ),
+ 
++                SettingsSwitch(
++                  title: t.settings.prefLabels.palmRejection,
++                  subtitle: t.settings.prefDescriptions.palmRejection,
++                  icon: Icons.back_hand,
++                  pref: stows.palmRejection,
++                  afterChange: (_) => setState(() {}),
++                ),
++                Collapsible(
++                  collapsed: !stows.palmRejection.value,
++                  axis: .vertical,
++                  child: Column(
++                    children: [
++                      SettingsSelection(
++                        title: t.settings.prefLabels.palmRejectionPalmSize,
++                        subtitle:
++                            t.settings.prefDescriptions.palmRejectionPalmSize,
++                        icon: Icons.pan_tool,
++                        pref: stows.palmRejectionPalmRadius,
++                        options: const <ToggleButtonsOption<double>>[
++                          ToggleButtonsOption(25, Text('25')),
++                          ToggleButtonsOption(32, Text('32')),
++                          ToggleButtonsOption(40, Text('40')),
++                          ToggleButtonsOption(50, Text('50')),
++                          ToggleButtonsOption(65, Text('65')),
++                        ],
++                      ),
++                      SettingsSelection(
++                        title: t.settings.prefLabels.palmRejectionStylusSize,
++                        subtitle:
++                            t.settings.prefDescriptions.palmRejectionStylusSize,
++                        icon: Icons.edit,
++                        pref: stows.palmRejectionStylusRadius,
++                        options: const <ToggleButtonsOption<double>>[
++                          ToggleButtonsOption(6, Text('6')),
++                          ToggleButtonsOption(8, Text('8')),
++                          ToggleButtonsOption(10, Text('10')),
++                          ToggleButtonsOption(13, Text('13')),
++                          ToggleButtonsOption(16, Text('16')),
++                        ],
++                      ),
++                      SettingsSelection(
++                        title: t.settings.prefLabels.palmRejectionEdgeMargin,
++                        subtitle:
++                            t.settings.prefDescriptions.palmRejectionEdgeMargin,
++                        icon: Icons.crop_free,
++                        pref: stows.palmRejectionEdgeMargin,
++                        options: <ToggleButtonsOption<double>>[
++                          ToggleButtonsOption(
++                            0,
++                            Text(t.settings.palmRejectionEdgeOff),
++                          ),
++                          const ToggleButtonsOption(12, Text('12')),
++                          const ToggleButtonsOption(24, Text('24')),
++                          const ToggleButtonsOption(36, Text('36')),
++                        ],
++                      ),
++                      SettingsSwitch(
++                        title: t.settings.prefLabels.palmRejectionDebugOverlay,
++                        subtitle: t
++                            .settings
++                            .prefDescriptions
++                            .palmRejectionDebugOverlay,
++                        icon: Icons.bug_report,
++                        pref: stows.palmRejectionDebugOverlay,
++                      ),
++                    ],
++                  ),
++                ),
++
+                 SettingsSubtitle(subtitle: t.settings.prefCategories.editor),
+                 SettingsSelection(
+                   title: t.settings.prefLabels.editorToolbarAlignment,
